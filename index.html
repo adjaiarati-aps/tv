@@ -124,11 +124,9 @@ async function listarPasta() {
 
 const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Baixa em pedaços de 4 MB, tentando de novo se a internet falhar no meio.
-// Só guarda (e substitui o arquivo antigo) quando o arquivo novo está completo.
-async function baixar(f, progresso) {
-  const url = `https://www.googleapis.com/drive/v3/files/${f.id}?alt=media&key=${encodeURIComponent(cfg.key)}`;
-  const total = Number(f.size) || 0;
+// Modo 1: baixa em pedaços de 4 MB, tentando de novo se a internet falhar no meio.
+// Se o navegador da TV bloquear esse modo, cai para o modo 2 (arquivo inteiro).
+async function baixarEmPedacos(url, f, total, progresso) {
   const PEDACO = 4 * 1024 * 1024;
   const partes = [];
   let pos = 0, acabou = false;
@@ -144,6 +142,8 @@ async function baixar(f, progresso) {
         blob = await r.blob();
         break;
       } catch (e) {
+        // falha já no primeiro pedaço = o navegador não aceita o cabeçalho Range
+        if (pos === 0 && e instanceof TypeError) { const x = new Error('Range bloqueado'); x.semRange = true; throw x; }
         erro = e;
         await dormir(2000 * t);
       }
@@ -161,8 +161,48 @@ async function baixar(f, progresso) {
       if (blob.size < PEDACO || (total && pos >= total)) acabou = true;
     }
   }
+  return new Blob(partes, { type: f.mimeType });
+}
 
-  const arquivo = new Blob(partes, { type: f.mimeType });
+// Modo 2: baixa o arquivo inteiro, sem cabeçalhos especiais, passando os dados para blobs aos poucos.
+async function baixarInteiro(url, f, total, progresso) {
+  let erro = null;
+  for (let t = 1; t <= 3; t++) {
+    try {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error('Download ' + r.status);
+      if (!r.body || !r.body.getReader) return await r.blob();
+      const leitor = r.body.getReader();
+      const blobs = [];
+      let pedaco = [], tam = 0, lidos = 0;
+      for (;;) {
+        const { done, value } = await leitor.read();
+        if (done) break;
+        pedaco.push(value); tam += value.length; lidos += value.length;
+        if (tam >= 8 * 1024 * 1024) { blobs.push(new Blob(pedaco)); pedaco = []; tam = 0; }
+        if (progresso && total) progresso(Math.min(100, Math.round((lidos * 100) / total)));
+      }
+      if (pedaco.length) blobs.push(new Blob(pedaco));
+      return new Blob(blobs, { type: f.mimeType });
+    } catch (e) {
+      erro = e;
+      await dormir(3000 * t);
+    }
+  }
+  throw erro || new Error('Download falhou');
+}
+
+// Só guarda (e substitui o arquivo antigo) quando o arquivo novo está completo.
+async function baixar(f, progresso) {
+  const url = `https://www.googleapis.com/drive/v3/files/${f.id}?alt=media&key=${encodeURIComponent(cfg.key)}`;
+  const total = Number(f.size) || 0;
+  let arquivo;
+  try {
+    arquivo = await baixarEmPedacos(url, f, total, progresso);
+  } catch (e) {
+    if (e && e.semRange) arquivo = await baixarInteiro(url, f, total, progresso);
+    else throw e;
+  }
   if (total && arquivo.size !== total) throw new Error(`arquivo incompleto (${arquivo.size} de ${total} bytes)`);
   const c = await caches.open(MEDIA);
   await c.put(keyFor(f.id), new Response(arquivo, {
