@@ -110,7 +110,7 @@ function mostrarStatus() { dizer((cfg.nome ? cfg.nome + ' · ' : '') + ultimoSta
 async function listarPasta() {
   const q = `'${cfg.folder}' in parents and trashed=false`;
   const url = 'https://www.googleapis.com/drive/v3/files?q=' + encodeURIComponent(q) +
-    '&fields=' + encodeURIComponent('files(id,name,mimeType,modifiedTime,md5Checksum)') +
+    '&fields=' + encodeURIComponent('files(id,name,mimeType,modifiedTime,md5Checksum,size)') +
     '&orderBy=name&pageSize=200&key=' + encodeURIComponent(cfg.key);
   const r = await fetch(url);
   if (!r.ok) {
@@ -122,12 +122,52 @@ async function listarPasta() {
   return (j.files || []).filter((f) => /^(video|image)\//.test(f.mimeType));
 }
 
-async function baixar(f) {
+const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Baixa em pedaços de 4 MB, tentando de novo se a internet falhar no meio.
+// Só guarda (e substitui o arquivo antigo) quando o arquivo novo está completo.
+async function baixar(f, progresso) {
   const url = `https://www.googleapis.com/drive/v3/files/${f.id}?alt=media&key=${encodeURIComponent(cfg.key)}`;
-  const r = await fetch(url);
-  if (!r.ok) throw new Error('Download ' + r.status);
+  const total = Number(f.size) || 0;
+  const PEDACO = 4 * 1024 * 1024;
+  const partes = [];
+  let pos = 0, acabou = false;
+
+  while (!acabou) {
+    let blob = null, status = 0, erro = null;
+    for (let t = 1; t <= 6; t++) {
+      try {
+        const r = await fetch(url, { headers: { Range: `bytes=${pos}-${pos + PEDACO - 1}` } });
+        status = r.status;
+        if (r.status === 416) { blob = new Blob([]); break; }
+        if (!r.ok) throw new Error('Download ' + r.status);
+        blob = await r.blob();
+        break;
+      } catch (e) {
+        erro = e;
+        await dormir(2000 * t);
+      }
+    }
+    if (!blob) throw erro || new Error('Download falhou');
+
+    if (status === 200) {            // o servidor mandou o arquivo inteiro de uma vez
+      partes.length = 0;
+      partes.push(blob);
+      acabou = true;
+    } else {
+      partes.push(blob);
+      pos += blob.size;
+      if (progresso && total) progresso(Math.min(100, Math.round((pos * 100) / total)));
+      if (blob.size < PEDACO || (total && pos >= total)) acabou = true;
+    }
+  }
+
+  const arquivo = new Blob(partes, { type: f.mimeType });
+  if (total && arquivo.size !== total) throw new Error(`arquivo incompleto (${arquivo.size} de ${total} bytes)`);
   const c = await caches.open(MEDIA);
-  await c.put(keyFor(f.id), r);   // só substitui o arquivo antigo quando o novo terminou de baixar
+  await c.put(keyFor(f.id), new Response(arquivo, {
+    headers: { 'Content-Type': f.mimeType, 'Content-Length': String(arquivo.size) }
+  }));
 }
 
 // ---------- Sincronização ----------
@@ -162,7 +202,10 @@ async function sincronizar() {
       ultimoStatus = `Baixando ${n} de ${pendentes.length}: ${f.name}`;
       if (DEBUG) dizer(ultimoStatus, { fixo: true });
       try {
-        await baixar(f);
+        await baixar(f, (p) => {
+          ultimoStatus = `Baixando ${n} de ${pendentes.length}: ${f.name} (${p}%)`;
+          if (DEBUG) dizer(ultimoStatus, { fixo: true });
+        });
         meta[f.id] = { name: f.name, mime: f.mimeType, v: f.md5Checksum || f.modifiedTime };
         save('tv.meta', meta);
         gravarLista(montar(false));
