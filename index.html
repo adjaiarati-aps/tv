@@ -139,10 +139,23 @@ async function sincronizar() {
   try {
     const arquivos = await listarPasta();
     const meta = load('tv.meta', {});
-    const cache = await caches.open(MEDIA);
+    const temCache = 'caches' in window;
+    const cache = temCache ? await caches.open(MEDIA) : null;
+    const falhas = [];
+
+    // lista de reprodução: o que está salvo no aparelho (e, se pedido, o que só dá para tocar pela internet)
+    const montar = (comStream) => arquivos
+      .filter((f) => meta[f.id] || comStream)
+      .map((f) => meta[f.id]
+        ? { id: f.id, name: f.name, mime: meta[f.id].mime }
+        : { id: f.id, name: f.name, mime: f.mimeType, stream: true });
+    const gravarLista = (l) => {
+      if (JSON.stringify(load('tv.list', [])) !== JSON.stringify(l)) { save('tv.list', l); mudou = true; }
+    };
+    const aplicar = () => { if (mudou) { mudou = false; aoMudarLista(); } };
 
     // baixa o que é novo ou foi trocado
-    const pendentes = arquivos.filter((f) => meta[f.id]?.v !== (f.md5Checksum || f.modifiedTime));
+    const pendentes = temCache ? arquivos.filter((f) => meta[f.id]?.v !== (f.md5Checksum || f.modifiedTime)) : [];
     let n = 0;
     for (const f of pendentes) {
       n++;
@@ -152,9 +165,11 @@ async function sincronizar() {
         await baixar(f);
         meta[f.id] = { name: f.name, mime: f.mimeType, v: f.md5Checksum || f.modifiedTime };
         save('tv.meta', meta);
-        mudou = true;
+        gravarLista(montar(false));
+        aplicar();               // já começa a tocar assim que o primeiro vídeo terminar de baixar
       } catch (e) {
         console.warn('Falha ao baixar', f.name, e);
+        falhas.push(f.name + ': ' + ((e && e.message) || e));
       }
     }
 
@@ -162,22 +177,28 @@ async function sincronizar() {
     const ids = new Set(arquivos.map((f) => f.id));
     for (const id of Object.keys(meta)) {
       if (!ids.has(id)) {
-        await cache.delete(keyFor(id));
+        if (cache) await cache.delete(keyFor(id));
         delete meta[id];
         mudou = true;
       }
     }
     save('tv.meta', meta);
 
-    // monta a lista de reprodução (só o que já está salvo no aparelho)
-    const lista = arquivos
-      .filter((f) => meta[f.id])
-      .map((f) => ({ id: f.id, name: f.name, mime: meta[f.id].mime }));
-    const antiga = load('tv.list', []);
-    if (JSON.stringify(antiga) !== JSON.stringify(lista)) { save('tv.list', lista); mudou = true; }
+    // o que não conseguiu ser salvo toca direto da internet (não funciona offline, mas não deixa a tela vazia)
+    const lista = montar(true);
+    gravarLista(lista);
 
-    ultimoStatus = `Atualizado às ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}. ${lista.length} item(ns).`;
-    if (DEBUG) dizer(ultimoStatus, { fixo: true });
+    const hora = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    if (!temCache) {
+      ultimoStatus = 'Este navegador não guarda vídeos. Tocando pela internet.';
+      dizer(ultimoStatus, { erro: true });
+    } else if (falhas.length) {
+      ultimoStatus = `Não consegui guardar: ${falhas[0]}. Tocando pela internet.`;
+      dizer(ultimoStatus, { erro: true });
+    } else {
+      ultimoStatus = `Atualizado às ${hora}. ${lista.length} item(ns).`;
+      if (DEBUG) dizer(ultimoStatus, { fixo: true });
+    }
   } catch (e) {
     if (e.status === 403 || e.status === 400) {
       ultimoStatus = 'Chave de acesso inválida ou Drive API desligada.';
@@ -186,7 +207,7 @@ async function sincronizar() {
       ultimoStatus = 'Pasta não encontrada. Confira o link e o compartilhamento.';
       dizer(ultimoStatus, { erro: true });
     } else {
-      ultimoStatus = 'Sem internet. Tocando o que está salvo.';
+      ultimoStatus = 'Sem conexão com o Google (' + ((e && e.message) || e) + '). Tocando o que está salvo.';
       if (DEBUG) dizer(ultimoStatus, { fixo: true, erro: true });
     }
   } finally {
@@ -223,27 +244,35 @@ async function tocarProximo() {
   const item = lista[(i + 1) % lista.length];
   atual = item;
 
-  let blob;
-  try {
-    const c = await caches.open(MEDIA);
-    const r = await c.match(keyFor(item.id));
-    blob = r ? await r.blob() : null;
-  } catch { blob = null; }
-  if (!blob) { timer = setTimeout(tocarProximo, 1500); return; }
+  let origem;
+  let novoBlobUrl = null;
+  if (item.stream) {
+    origem = `https://www.googleapis.com/drive/v3/files/${item.id}?alt=media&key=${encodeURIComponent(cfg.key)}`;
+  } else {
+    let blob = null;
+    try {
+      const c = await caches.open(MEDIA);
+      const r = await c.match(keyFor(item.id));
+      blob = r ? await r.blob() : null;
+    } catch { blob = null; }
+    if (!blob) { timer = setTimeout(tocarProximo, 1500); return; }
+    novoBlobUrl = URL.createObjectURL(blob);
+    origem = novoBlobUrl;
+  }
 
   const antigo = blobUrl;
-  blobUrl = URL.createObjectURL(blob);
+  blobUrl = novoBlobUrl;
   aguarde.hidden = true;
 
   if (item.mime.startsWith('image/')) {
     vid.pause(); vid.hidden = true;
-    img.src = blobUrl; img.hidden = false;
+    img.src = origem; img.hidden = false;
     timer = setTimeout(tocarProximo, IMG_SEG * 1000);
   } else {
     img.hidden = true; vid.hidden = false;
     vid.loop = lista.length === 1;
     vid.muted = MUDO;
-    vid.src = blobUrl;
+    vid.src = origem;
     try { await vid.play(); }
     catch { vid.muted = true; vid.play().catch(() => {}); }   // se o navegador bloquear o som, toca mudo
   }
@@ -251,7 +280,12 @@ async function tocarProximo() {
 }
 
 vid.addEventListener('ended', tocarProximo);
-vid.addEventListener('error', () => { timer = setTimeout(tocarProximo, 2000); });
+vid.addEventListener('error', () => {
+  const c = vid.error ? vid.error.code : '?';
+  ultimoStatus = 'Este navegador não conseguiu tocar o vídeo' + (atual ? ' ' + atual.name : '') + ' (erro ' + c + ').';
+  if (DEBUG) dizer(ultimoStatus, { fixo: true, erro: true });
+  timer = setTimeout(tocarProximo, 2000);
+});
 
 // ---------- Tela de configuração ----------
 function abrirConfig() {
