@@ -315,6 +315,10 @@ function mostrarAguarde(titulo, texto) {
   $('aguardeTexto').textContent = texto;
 }
 
+const nivel = {};      // para cada vídeo: de que forma o navegador consegue tocar (sw -> blob -> internet)
+let modoAtual = null;
+const temSW = () => !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+
 async function tocarProximo() {
   clearTimeout(timer);
   const lista = load('tv.list', []);
@@ -325,12 +329,25 @@ async function tocarProximo() {
   }
   const i = atual ? lista.findIndex((x) => x.id === atual.id) : -1;
   const item = lista[(i + 1) % lista.length];
+  await tocarItem(item);
+}
+
+async function tocarItem(item) {
+  clearTimeout(timer);
   atual = item;
+  const lista = load('tv.list', []);
+
+  // 1) endereço interno servido pelo próprio player (o navegador trata como um vídeo normal)
+  // 2) cópia em memória (blob)  3) direto da internet
+  const modo = item.stream ? 'net' : (nivel[item.id] || (temSW() ? 'sw' : 'blob'));
+  modoAtual = modo;
 
   let origem;
   let novoBlobUrl = null;
-  if (item.stream) {
+  if (modo === 'net') {
     origem = `https://www.googleapis.com/drive/v3/files/${item.id}?alt=media&key=${encodeURIComponent(cfg.key)}`;
+  } else if (modo === 'sw') {
+    origem = `_media/${encodeURIComponent(item.id)}`;
   } else {
     let blob = null;
     try {
@@ -365,8 +382,17 @@ async function tocarProximo() {
 vid.addEventListener('ended', tocarProximo);
 vid.addEventListener('error', () => {
   const c = vid.error ? vid.error.code : '?';
-  ultimoStatus = 'Este navegador não conseguiu tocar o vídeo' + (atual ? ' ' + atual.name : '') + ' (erro ' + c + ').';
-  if (DEBUG) dizer(ultimoStatus, { fixo: true, erro: true });
+  // se este jeito de tocar falhou, tenta o próximo jeito antes de desistir do vídeo
+  const proximo = { sw: 'blob', blob: 'net' }[modoAtual];
+  if (atual && proximo) {
+    nivel[atual.id] = proximo;
+    ultimoStatus = `Mudando o modo de reprodução (${modoAtual} → ${proximo}), erro ${c}.`;
+    if (DEBUG) dizer(ultimoStatus, { fixo: true, erro: true });
+    tocarItem(atual);
+    return;
+  }
+  ultimoStatus = 'Este navegador não conseguiu tocar o vídeo' + (atual ? ' ' + atual.name : '') + ` (erro ${c}, modo ${modoAtual}).`;
+  dizer(ultimoStatus, { erro: true });
   timer = setTimeout(tocarProximo, 2000);
 });
 
